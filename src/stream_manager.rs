@@ -132,6 +132,8 @@ impl MonitorStream {
         let frame_notify = Arc::new(tokio::sync::Notify::new());
         let frame_seq = Arc::new(AtomicU64::new(0));
 
+        let shows_cursor = frame_tx.is_some();
+
         let inner = FrameReceiverInner {
             latest_frame: latest_frame.clone(),
             frame_notify: frame_notify.clone(),
@@ -147,7 +149,7 @@ impl MonitorStream {
         cfg.set_width(width as usize);
         cfg.set_height(height as usize);
         cfg.set_pixel_format(cv::PixelFormat::_32_BGRA);
-        cfg.set_shows_cursor(false);
+        cfg.set_shows_cursor(shows_cursor);
         if api::macos_available("15.0") {
             cfg.set_show_mouse_clicks(false);
         }
