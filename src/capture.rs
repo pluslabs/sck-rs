@@ -4,6 +4,7 @@ use cidre::{api, cv, ns, sc};
 use image::RgbaImage;
 use once_cell::sync::Lazy;
 use std::panic;
+use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tracing::debug;
 
@@ -141,8 +142,34 @@ extern "C" {
     fn CVPixelBufferGetBaseAddress(pixelBuffer: *const std::ffi::c_void) -> *const u8;
 }
 
-/// Extract an RGBA image from a cv::ImageBuf (pixel buffer)
-fn image_buf_to_rgba(image_buf: &mut cv::ImageBuf) -> XCapResult<RgbaImage> {
+/// Packed BGRA frame used by the HD recorder path.
+///
+/// ScreenCaptureKit already produces BGRA. Keeping that format avoids a full
+/// scalar BGRA -> RGBA channel swap before the encoder converts the frame to
+/// YUV.
+#[derive(Clone, Debug)]
+pub struct HdFrame {
+    width: u32,
+    height: u32,
+    data: Arc<Vec<u8>>,
+}
+
+impl HdFrame {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn data(&self) -> Arc<Vec<u8>> {
+        Arc::clone(&self.data)
+    }
+}
+
+/// Copy a BGRA pixel buffer into tightly packed rows.
+fn image_buf_to_bgra(image_buf: &mut cv::ImageBuf) -> XCapResult<HdFrame> {
     // Get all metadata BEFORE locking
     let width = image_buf.width();
     let height = image_buf.height();
@@ -231,25 +258,21 @@ fn image_buf_to_rgba(image_buf: &mut cv::ImageBuf) -> XCapResult<RgbaImage> {
         // Create a slice from the raw pixel data
         let pixels = unsafe { std::slice::from_raw_parts(pixels_ptr, data_size) };
 
-        // Copy and convert BGRA to RGBA
+        // Copy rows without touching channel order. Pixel buffers may have
+        // alignment padding at the end of each row, while rawvideo expects
+        // tightly packed pixels.
         let mut buffer = Vec::with_capacity(width * height * 4);
-
         for row in 0..height {
             let row_start = row * bytes_per_row;
-            for col in 0..width {
-                let pixel_start = row_start + col * 4;
-                if pixel_start + 3 < pixels.len() {
-                    // BGRA to RGBA conversion
-                    buffer.push(pixels[pixel_start + 2]); // R
-                    buffer.push(pixels[pixel_start + 1]); // G
-                    buffer.push(pixels[pixel_start]); // B
-                    buffer.push(pixels[pixel_start + 3]); // A
-                }
-            }
+            let row_end = row_start + width * 4;
+            buffer.extend_from_slice(&pixels[row_start..row_end]);
         }
 
-        RgbaImage::from_raw(width as u32, height as u32, buffer)
-            .ok_or_else(|| XCapError::capture_failed("Failed to create image from buffer"))
+        Ok(HdFrame {
+            width: width as u32,
+            height: height as u32,
+            data: Arc::new(buffer),
+        })
     };
 
     // Unlock
@@ -264,6 +287,21 @@ fn image_buf_to_rgba(image_buf: &mut cv::ImageBuf) -> XCapResult<RgbaImage> {
     result
 }
 
+/// Extract an RGBA image from a cv::ImageBuf (pixel buffer).
+fn image_buf_to_rgba(image_buf: &mut cv::ImageBuf) -> XCapResult<RgbaImage> {
+    let frame = image_buf_to_bgra(image_buf)?;
+    let width = frame.width;
+    let height = frame.height;
+    let mut buffer = Arc::try_unwrap(frame.data).unwrap_or_else(|data| (*data).clone());
+
+    for pixel in buffer.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+
+    RgbaImage::from_raw(width, height, buffer)
+        .ok_or_else(|| XCapError::capture_failed("Failed to create image from buffer"))
+}
+
 /// Safely call image_buf_to_rgba with catch_unwind to prevent panics from
 /// corrupt pixel buffers from crashing the entire application.
 pub(crate) fn safe_image_buf_to_rgba(image_buf: &mut cv::ImageBuf) -> XCapResult<RgbaImage> {
@@ -271,6 +309,16 @@ pub(crate) fn safe_image_buf_to_rgba(image_buf: &mut cv::ImageBuf) -> XCapResult
         Ok(result) => result,
         Err(_) => Err(XCapError::capture_failed(
             "Panic in image_buf_to_rgba: pixel buffer may be corrupt or deallocated",
+        )),
+    }
+}
+
+/// Safely copy an image buffer as packed BGRA for the HD encoder path.
+pub(crate) fn safe_image_buf_to_bgra(image_buf: &mut cv::ImageBuf) -> XCapResult<HdFrame> {
+    match panic::catch_unwind(panic::AssertUnwindSafe(|| image_buf_to_bgra(image_buf))) {
+        Ok(result) => result,
+        Err(_) => Err(XCapError::capture_failed(
+            "Panic in image_buf_to_bgra: pixel buffer may be corrupt or deallocated",
         )),
     }
 }
